@@ -14,6 +14,8 @@ import java.util.function.Predicate;
  */
 public final class JaneActions {
 
+    private static final int RETRY_COOLDOWN_TICKS = 15;
+
     private JaneActions() {}
 
     public static <T extends LivingEntity> Jane scanForTarget(
@@ -26,7 +28,7 @@ public final class JaneActions {
         return Jane.builder(id)
                 .during(ctx -> {
                     var mob = ctx.getMob();
-                    if (mob.tickCount % intervalTicks == 0) {
+                    if ((mob.tickCount + mob.getId()) % intervalTicks == 0) {
                         AABB searchArea = mob.getBoundingBox().inflate(radius, radius / 2.0D, radius);
                         List<T> targets = mob.level().getEntitiesOfClass(
                                 targetClass,
@@ -45,9 +47,13 @@ public final class JaneActions {
 
     public static Jane goTo(String id, JaneKey<Vec3> targetKey, double speed, double arrivalRadius) {
         double arrivalSq = arrivalRadius * arrivalRadius;
+        JaneKey<Integer> retryKey = JaneKey.of("jane_retry:" + id, Integer.class);
         return Jane.builder(id)
                 .when(ctx -> ctx.has(targetKey))
-                .onStart(ctx -> ctx.getVec3(targetKey).ifPresent(pos -> Robyn.of(ctx.getMob()).speed(speed).goTo(pos)))
+                .onStart(ctx -> {
+                    ctx.setTimer(retryKey, RETRY_COOLDOWN_TICKS);
+                    ctx.getVec3(targetKey).ifPresent(pos -> Robyn.of(ctx.getMob()).speed(speed).goTo(pos));
+                })
                 .during(ctx -> {
                     var destOpt = ctx.getVec3(targetKey);
                     if (destOpt.isEmpty()) return JaneStatus.FAILURE;
@@ -57,7 +63,13 @@ public final class JaneActions {
                         return JaneStatus.SUCCESS;
                     }
                     if (!Robyn.of(ctx.getMob()).isNavigating()) {
-                        return Robyn.of(ctx.getMob()).speed(speed).goTo(dest) ? JaneStatus.RUNNING : JaneStatus.FAILURE;
+                        if (!ctx.tickDown(retryKey)) {
+                            return JaneStatus.RUNNING;
+                        }
+                        ctx.setTimer(retryKey, RETRY_COOLDOWN_TICKS);
+                        return Robyn.of(ctx.getMob()).speed(speed).goTo(dest)
+                                ? JaneStatus.RUNNING
+                                : JaneStatus.FAILURE;
                     }
                     return JaneStatus.RUNNING;
                 })
@@ -67,9 +79,13 @@ public final class JaneActions {
 
     public static Jane followTarget(String id, double speed, double stopDistance) {
         double stopSq = stopDistance * stopDistance;
+        JaneKey<Integer> retryKey = JaneKey.of("jane_retry:" + id, Integer.class);
         return Jane.builder(id)
                 .when(JaneContext::hasTarget)
-                .onStart(ctx -> ctx.getTarget().ifPresent(t -> Robyn.of(ctx.getMob()).speed(speed).follow(t)))
+                .onStart(ctx -> {
+                    ctx.setTimer(retryKey, RETRY_COOLDOWN_TICKS);
+                    ctx.getTarget().ifPresent(t -> Robyn.of(ctx.getMob()).speed(speed).follow(t));
+                })
                 .during(ctx -> {
                     var targetOpt = ctx.getTarget();
                     if (targetOpt.isEmpty() || !targetOpt.get().isAlive()) {
@@ -80,7 +96,8 @@ public final class JaneActions {
                         Robyn.of(ctx.getMob()).stop();
                         return JaneStatus.SUCCESS;
                     }
-                    if (!Robyn.of(ctx.getMob()).isNavigating()) {
+                    if (!Robyn.of(ctx.getMob()).isNavigating() && ctx.tickDown(retryKey)) {
+                        ctx.setTimer(retryKey, RETRY_COOLDOWN_TICKS);
                         Robyn.of(ctx.getMob()).speed(speed).follow(target);
                     }
                     return JaneStatus.RUNNING;
@@ -90,13 +107,18 @@ public final class JaneActions {
     }
 
     public static Jane wanderPois(String id, double speed, int maxTicks) {
-        String timerKey = id + "_timer";
+        JaneKey<Integer> timerKey = JaneKey.of("jane_timer:" + id, Integer.class);
+        JaneKey<Boolean> startedKey = JaneKey.of("jane_started:" + id, Boolean.class);
         return Jane.builder(id)
                 .onStart(ctx -> {
                     ctx.setTimer(timerKey, maxTicks);
-                    Robyn.of(ctx.getMob()).speed(speed).explorePois();
+                    boolean started = Robyn.of(ctx.getMob()).speed(speed).explorePois();
+                    ctx.set(startedKey, started);
                 })
                 .during(ctx -> {
+                    if (!ctx.get(startedKey).orElse(false)) {
+                        return JaneStatus.FAILURE;
+                    }
                     if (ctx.tickDown(timerKey) || !Robyn.of(ctx.getMob()).isNavigating()) {
                         return JaneStatus.SUCCESS;
                     }
@@ -107,14 +129,14 @@ public final class JaneActions {
     }
 
     public static Jane waitTicks(String id, int ticks, Function<JaneContext, Boolean> interruptCheck) {
-        String timerKey = id + "_wait";
+        JaneKey<Integer> waitKey = JaneKey.of("jane_wait:" + id, Integer.class);
         return Jane.builder(id)
-                .onStart(ctx -> ctx.setTimer(timerKey, ticks))
+                .onStart(ctx -> ctx.setTimer(waitKey, ticks))
                 .during(ctx -> {
                     if (interruptCheck != null && interruptCheck.apply(ctx)) {
                         return JaneStatus.FAILURE;
                     }
-                    return ctx.tickDown(timerKey) ? JaneStatus.SUCCESS : JaneStatus.RUNNING;
+                    return ctx.tickDown(waitKey) ? JaneStatus.SUCCESS : JaneStatus.RUNNING;
                 })
                 .build();
     }

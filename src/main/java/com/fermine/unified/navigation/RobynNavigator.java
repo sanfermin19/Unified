@@ -13,6 +13,7 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.network.PacketDistributor;
 
@@ -21,9 +22,13 @@ import java.util.List;
 
 /**
  * Unified navigation controller attached to every LivingEntity.
- * Refreshes the MacroField periodically and steers smoothly along Robyn* Bézier waypoints each tick.
+ * Refreshes the MacroField on demand and steers smoothly along Robyn* Bézier waypoints each tick.
  */
 public class RobynNavigator {
+
+    private static final double ARRIVAL_DIST_SQR = 1.1D;
+    private static final double TARGET_MOVE_REPLAN_SQR = 2.25D; // 1.5 blocks
+    private static final int REPLAN_CHECK_INTERVAL = 12;
 
     private final LivingEntity entity;
     private PoiEvaluator poiEvaluator = PoiEvaluator.defaultTerrain();
@@ -31,9 +36,12 @@ public class RobynNavigator {
     @Nullable
     private Vec3 targetDestination;
     @Nullable
+    private Vec3 lastPlannedTarget;
+    @Nullable
     private Entity targetEntity;
     private double speedModifier = 1.0D;
     private boolean autoExplorePois = false;
+    private boolean debugSyncEnabled = false;
 
     @Nullable
     private MacroField activeMacroField;
@@ -48,7 +56,7 @@ public class RobynNavigator {
         this.entity = entity;
     }
 
-    // --- Fluent, Kid-Readable API ---
+    // --- Fluent API ---
 
     public RobynNavigator speed(double speedModifier) {
         this.speedModifier = speedModifier;
@@ -57,6 +65,11 @@ public class RobynNavigator {
 
     public RobynNavigator evaluator(PoiEvaluator evaluator) {
         this.poiEvaluator = evaluator;
+        return this;
+    }
+
+    public RobynNavigator debugSync(boolean enabled) {
+        this.debugSyncEnabled = enabled;
         return this;
     }
 
@@ -72,6 +85,7 @@ public class RobynNavigator {
         this.targetEntity = null;
         this.autoExplorePois = false;
         this.targetDestination = destination;
+        this.lastCheckPos = entity.position();
         this.stuckTicks = 0;
         return replan();
     }
@@ -80,26 +94,27 @@ public class RobynNavigator {
         this.targetEntity = target;
         this.autoExplorePois = false;
         this.targetDestination = target.position();
+        this.lastCheckPos = entity.position();
         this.stuckTicks = 0;
         return replan();
     }
 
-    /**
-     * Enables autonomous POI wandering: scans detection_radius and routes toward the highest-weight block.
-     */
     public boolean explorePois() {
         this.targetEntity = null;
         this.targetDestination = null;
         this.autoExplorePois = true;
+        this.lastCheckPos = entity.position();
         this.stuckTicks = 0;
         return replan();
     }
 
     public void stop() {
         this.targetDestination = null;
+        this.lastPlannedTarget = null;
         this.targetEntity = null;
         this.autoExplorePois = false;
         this.activeRobynPath = null;
+        this.lastCheckPos = entity.position();
         this.stuckTicks = 0;
         syncDebugToClients();
     }
@@ -124,7 +139,6 @@ public class RobynNavigator {
         if (entity.level().isClientSide()) return;
         tickCounter++;
 
-        // Update dynamic entity target position if following a moving entity
         if (targetEntity != null) {
             if (!targetEntity.isAlive()) {
                 stop();
@@ -137,17 +151,31 @@ public class RobynNavigator {
             return;
         }
 
-        // Refresh MacroField & Robyn* spline every 8 ticks (or immediately if path finished/missing)
-        // Stagger MacroField replans every 12 ticks using entity ID so all mobs don't scan on the same tick
-        int replanInterval = 12;
-        boolean staggeredTurn = ((tickCounter + entity.getId()) % replanInterval == 0);
-        boolean needsReplan = activeRobynPath == null || activeRobynPath.isDone() || staggeredTurn;
+        // Check arrival against explicit target, or local POI destination in explore mode
+        Vec3 goalCheck = (targetDestination != null)
+                ? targetDestination
+                : (activeRobynPath != null ? activeRobynPath.getDestination() : null);
+
+        if (goalCheck != null && entity.position().distanceToSqr(goalCheck) <= ARRIVAL_DIST_SQR) {
+            stop();
+            return;
+        }
+
+        boolean staggeredTurn = ((tickCounter + entity.getId()) % REPLAN_CHECK_INTERVAL == 0);
+        boolean needsReplan = activeRobynPath == null || activeRobynPath.isDone();
+
+        if (!needsReplan && staggeredTurn) {
+            boolean targetMoved = targetDestination != null
+                    && (lastPlannedTarget == null
+                    || targetDestination.distanceToSqr(lastPlannedTarget) > TARGET_MOVE_REPLAN_SQR);
+            boolean nearingEndOfWindow = activeRobynPath.getCurrentWaypointIndex() >= activeRobynPath.getWaypoints().size() - 2;
+            boolean blockedAhead = !activeRobynPath.getSplines().isEmpty()
+                    && !RobynMicroPlanner.isSplineClear(entity.level(), entity, activeRobynPath.getSplines().getFirst());
+
+            needsReplan = targetMoved || nearingEndOfWindow || blockedAhead;
+        }
 
         if (needsReplan) {
-            if (targetDestination != null && entity.position().distanceToSqr(targetDestination) <= 1.1D) {
-                stop();
-                return;
-            }
             replan();
         }
 
@@ -155,12 +183,13 @@ public class RobynNavigator {
             return;
         }
 
-        // Stuck detection every 10 ticks
-        if (tickCounter % 10 == 0) {
+        // Staggered stuck detection
+        if ((tickCounter + entity.getId()) % 10 == 0) {
             if (entity.position().distanceToSqr(lastCheckPos) < 0.04D) {
                 stuckTicks += 10;
                 if (stuckTicks >= 30) {
                     stuckTicks = 0;
+                    lastCheckPos = entity.position();
                     replan();
                     return;
                 }
@@ -170,26 +199,36 @@ public class RobynNavigator {
             lastCheckPos = entity.position();
         }
 
-        // Advance along baked Bézier waypoints
-        Vec3 currentWaypoint = activeRobynPath.getCurrentWaypoint();
+        // Advance cleanly through any tightly spaced waypoints already within reach
         Vec3 pos = entity.position();
-        double horizDistSqr = (pos.x - currentWaypoint.x) * (pos.x - currentWaypoint.x)
-                + (pos.z - currentWaypoint.z) * (pos.z - currentWaypoint.z);
         double reachRadius = Math.max(0.45D, entity.getBbWidth() * 0.55D);
+        double reachRadiusSqr = reachRadius * reachRadius;
 
-        if (horizDistSqr <= reachRadius * reachRadius && Math.abs(pos.y - currentWaypoint.y) <= 1.25D) {
-            activeRobynPath.advanceWaypoint();
-            if (activeRobynPath.isDone()) {
-                return;
+        while (!activeRobynPath.isDone()) {
+            Vec3 wp = activeRobynPath.getCurrentWaypoint();
+            double dx = pos.x - wp.x;
+            double dz = pos.z - wp.z;
+            if ((dx * dx + dz * dz) <= reachRadiusSqr && Math.abs(pos.y - wp.y) <= 1.25D) {
+                activeRobynPath.advanceWaypoint();
+            } else {
+                break;
             }
-            currentWaypoint = activeRobynPath.getCurrentWaypoint();
         }
 
-        steerToward(currentWaypoint);
+        if (activeRobynPath.isDone()) {
+            if (targetDestination != null && pos.distanceToSqr(targetDestination) > ARRIVAL_DIST_SQR) {
+                replan();
+            }
+            return;
+        }
+
+        steerToward(activeRobynPath.getCurrentWaypoint());
     }
 
     public boolean replan() {
-        this.activeMacroField = MacroPoiScanner.scan(entity, targetDestination, poiEvaluator);
+        this.activeMacroField = MacroPoiScanner.scan(entity, targetDestination, poiEvaluator, debugSyncEnabled);
+        this.lastPlannedTarget = this.targetDestination;
+
         if (this.activeMacroField.isEmpty()) {
             this.activeRobynPath = null;
             syncDebugToClients();
@@ -206,16 +245,14 @@ public class RobynNavigator {
             mob.getMoveControl().setWantedPosition(waypoint.x, waypoint.y, waypoint.z, speedModifier);
             mob.getLookControl().setLookAt(waypoint.x, waypoint.y + entity.getEyeHeight(), waypoint.z);
 
-            // Explicitly trigger a jump when climbing a ledge or pressing against a steppable wall
-            double goalY = activeRobynPath != null ? activeRobynPath.getDestination().y : waypoint.y;
+            // Compare against current waypoint Y rather than a distant goal Y
             boolean needsStepUp = (waypoint.y - mob.getY()) > mob.maxUpStep()
-                    || (mob.horizontalCollision && (goalY > mob.getY() + 0.1D));
+                    || (mob.horizontalCollision && waypoint.y > mob.getY() + 0.1D);
 
             if (needsStepUp && mob.onGround()) {
                 mob.getJumpControl().jump();
             }
         } else {
-            // Direct steering fallback for non-Mob LivingEntities (e.g., automated player puppets)
             Vec3 delta = waypoint.subtract(entity.position());
             Vec3 horiz = new Vec3(delta.x, 0.0D, delta.z);
             if (horiz.lengthSqr() > 1.0E-4D) {
@@ -224,11 +261,16 @@ public class RobynNavigator {
                 entity.setYRot(targetYaw);
                 entity.setYHeadRot(targetYaw);
 
-                double moveSpeed = 0.1D * speedModifier;
+                double baseSpeed = entity.getAttributes().hasAttribute(Attributes.MOVEMENT_SPEED)
+                        ? entity.getAttributeValue(Attributes.MOVEMENT_SPEED)
+                        : 0.1D;
+                double moveSpeed = baseSpeed * speedModifier;
+
+                Vec3 vel = entity.getDeltaMovement();
                 entity.setDeltaMovement(
-                        dir.x * moveSpeed,
-                        entity.getDeltaMovement().y,
-                        dir.z * moveSpeed
+                        Mth.lerp(0.35D, vel.x, dir.x * moveSpeed),
+                        vel.y,
+                        Mth.lerp(0.35D, vel.z, dir.z * moveSpeed)
                 );
                 if (delta.y > 0.5D && entity.onGround()) {
                     entity.jumpFromGround();
@@ -238,7 +280,7 @@ public class RobynNavigator {
     }
 
     private void syncDebugToClients() {
-        if (entity.level().isClientSide()) return;
+        if (!debugSyncEnabled || entity.level().isClientSide()) return;
 
         double radius = entity.getAttributes().hasAttribute(UnifiedAttributes.DETECTION_RADIUS)
                 ? entity.getAttributeValue(UnifiedAttributes.DETECTION_RADIUS)

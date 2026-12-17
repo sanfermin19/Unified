@@ -3,7 +3,6 @@ package com.fermine.unified.navigation.robyn;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 
 /**
@@ -18,23 +17,22 @@ public class RobynPath {
     private int currentWaypointIndex = 0;
 
     public RobynPath(List<RobynSpline> splines, Vec3 destination) {
-        this.splines = Collections.unmodifiableList(splines);
+        this.splines = List.copyOf(splines);
         this.destination = destination;
-        this.waypoints = bakeWaypoints(splines);
+        this.waypoints = bakeWaypoints(this.splines);
     }
 
     private static List<Vec3> bakeWaypoints(List<RobynSpline> splines) {
         List<Vec3> baked = new ArrayList<>();
-        for (RobynSpline spline : splines) {
-            // Sample roughly every ~0.4 blocks so movement feels fluid without micro-stutter
+        for (int s = 0; s < splines.size(); s++) {
+            RobynSpline spline = splines.get(s);
             int steps = Math.max(4, (int) Math.ceil(spline.approximateLength() * 2.5D));
-            List<Vec3> samples = spline.samplePoints(steps);
-            if (!baked.isEmpty() && !samples.isEmpty()) {
-                samples.remove(0); // Avoid duplicate seam point between chained splines
+            int start = (s == 0) ? 0 : 1; // Skip duplicate seam point
+            for (int i = start; i <= steps; i++) {
+                baked.add(spline.evaluate((double) i / (double) steps));
             }
-            baked.addAll(samples);
         }
-        return Collections.unmodifiableList(baked);
+        return List.copyOf(baked);
     }
 
     public List<RobynSpline> getSplines() {

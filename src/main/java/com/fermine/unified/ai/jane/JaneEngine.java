@@ -7,7 +7,8 @@ import java.util.Map;
 
 /**
  * Hybrid HFSM + Behavior Tree AI runner.
- * Groups act as high-level states (e.g., IDLE, GRAZE, FLEE, HUNT) while Jane nodes execute ordered actions.
+ * Groups act as priority-ordered states (first registered = highest priority)
+ * while Jane nodes execute ordered actions inside the active group.
  */
 public class JaneEngine {
 
@@ -53,9 +54,12 @@ public class JaneEngine {
     }
 
     public void tick() {
+        // Pick the highest-priority group (first registered) that can enter
         for (JaneGroup group : groups.values()) {
-            if (group != activeGroup && group.canEnter(context)) {
-                switchGroup(group.getName());
+            if (group.canEnter(context)) {
+                if (group != activeGroup) {
+                    switchGroup(group.getName());
+                }
                 break;
             }
         }
@@ -66,14 +70,20 @@ public class JaneEngine {
             JaneStatus status = activeNode.tick(context);
             if (status != JaneStatus.RUNNING) {
                 activeNode = null;
+            } else {
+                return;
             }
-        } else {
-            for (Jane node : activeGroup.getNodes()) {
-                if (node.canExecute(context)) {
-                    activeNode = node;
-                    activeNode.tick(context);
-                    break;
+        }
+
+        // Select and immediately tick the first runnable node (no 1-tick dead gap)
+        for (Jane node : activeGroup.getNodes()) {
+            if (node.canExecute(context)) {
+                activeNode = node;
+                JaneStatus status = activeNode.tick(context);
+                if (status != JaneStatus.RUNNING) {
+                    activeNode = null;
                 }
+                break;
             }
         }
     }

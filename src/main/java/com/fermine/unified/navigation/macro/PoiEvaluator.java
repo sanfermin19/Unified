@@ -1,17 +1,18 @@
 package com.fermine.unified.navigation.macro;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.level.BlockGetter;
-import net.minecraft.world.level.LevelReader;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 
 /**
  * Scores a walkable block cell for macro navigation.
- * Positive values attract the entity (lower path cost / higher POI interest);
- * negative values repel the entity (higher traversal cost).
+ * Positive values attract the entity (POI interest);
+ * negative values repel the entity (additive traversal penalty).
  * Return Double.NEGATIVE_INFINITY to mark a cell completely impassable.
  */
 @FunctionalInterface
@@ -19,20 +20,27 @@ public interface PoiEvaluator {
 
     double evaluate(BlockGetter level, LivingEntity entity, BlockPos feetPos, BlockState feetState, BlockState groundState);
 
-    /**
-     * Sensible out-of-the-box terrain weights: avoids lava/fire, penalizes water unless aquatic,
-     * and treats solid walkable ground as neutral (0.0).
-     */
     static PoiEvaluator defaultTerrain() {
         return (level, entity, feetPos, feetState, groundState) -> {
             FluidState fluid = feetState.getFluidState();
 
-            // Never willingly path into lava or fire unless fire-immune
-            if (fluid.is(FluidTags.LAVA) || feetState.isFireSource((LevelReader) level, feetPos, net.minecraft.core.Direction.UP)) {
+            // Lava and fire hazards
+            if (fluid.is(FluidTags.LAVA)
+                    || feetState.is(BlockTags.FIRE)
+                    || feetState.is(BlockTags.CAMPFIRES)
+                    || groundState.is(Blocks.MAGMA_BLOCK)) {
                 return entity.fireImmune() ? -2.0D : Double.NEGATIVE_INFINITY;
             }
 
-            // Penalize water unless the entity can breathe underwater
+            // Damaging / trapping foliage & blocks
+            if (feetState.is(Blocks.SWEET_BERRY_BUSH)
+                    || feetState.is(Blocks.CACTUS)
+                    || feetState.is(Blocks.WITHER_ROSE)
+                    || feetState.is(Blocks.POWDER_SNOW)) {
+                return -8.0D;
+            }
+
+            // Water preference
             if (fluid.is(FluidTags.WATER)) {
                 return entity.canBreatheUnderwater() ? 1.5D : -4.0D;
             }

@@ -1,5 +1,6 @@
 package com.fermine.unified.mixin;
 
+import com.fermine.unified.entity.JaneEntity;
 import com.fermine.unified.navigation.RobynNavigable;
 import com.fermine.unified.navigation.RobynNavigator;
 import net.minecraft.world.entity.LivingEntity;
@@ -25,11 +26,13 @@ public abstract class LivingEntityMixin implements RobynNavigable {
 
     @Inject(method = "aiStep", at = @At("HEAD"))
     private void unified$tickRobynNavigator(CallbackInfo ci) {
+        LivingEntity self = (LivingEntity) (Object) this;
+
         if (this.unified$robynNavigator != null) {
             this.unified$robynNavigator.tick();
         }
 
-        if (!((LivingEntity) (Object) this).level().isClientSide() && this instanceof com.fermine.unified.entity.JaneEntity janeEntity) {
+        if (!self.level().isClientSide() && self instanceof JaneEntity janeEntity) {
             var engine = janeEntity.getJaneEngine();
             if (engine != null) {
                 engine.tick();

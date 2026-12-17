@@ -1,5 +1,6 @@
 package com.fermine.unified.navigation;
 
+import com.fermine.unified.navigation.robyn.RobynPath;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.Mob;
@@ -19,6 +20,9 @@ import java.util.List;
  */
 public class RobynPathNavigation extends GroundPathNavigation {
 
+    @Nullable
+    private RobynPath lastSyncedRobynPath;
+
     public RobynPathNavigation(Mob mob, Level level) {
         super(mob, level);
     }
@@ -32,7 +36,7 @@ public class RobynPathNavigation extends GroundPathNavigation {
         this.speedModifier = speed;
         this.targetPos = BlockPos.containing(x, y, z);
         boolean started = robyn().speed(speed).goTo(x, y, z);
-        this.path = started ? buildVanillaShadowPath(this.targetPos) : null;
+        syncShadowPath(robyn().getActiveRobynPath());
         return started;
     }
 
@@ -41,7 +45,7 @@ public class RobynPathNavigation extends GroundPathNavigation {
         this.speedModifier = speed;
         this.targetPos = entity.blockPosition();
         boolean started = robyn().speed(speed).follow(entity);
-        this.path = started ? buildVanillaShadowPath(this.targetPos) : null;
+        syncShadowPath(robyn().getActiveRobynPath());
         return started;
     }
 
@@ -62,17 +66,18 @@ public class RobynPathNavigation extends GroundPathNavigation {
     @Override
     public void tick() {
         this.tick++;
-        var robynPath = robyn().getActiveRobynPath();
+        RobynPath robynPath = robyn().getActiveRobynPath();
         if (robynPath == null || robynPath.isDone()) {
             this.path = null;
+            this.lastSyncedRobynPath = null;
             return;
         }
 
-        // Keep the shadow Path synced with RobynPath's current waypoint so Brain behaviors
-        // (MoveToTargetSink on Camels, Armadillos, Sniffers, etc.) see live progress
-        if (this.path == null) {
-            this.path = buildVanillaShadowPath(this.targetPos != null ? this.targetPos : this.mob.blockPosition());
+        // Rebuild shadow Path if RobynNavigator replaced the active path
+        if (this.path == null || robynPath != this.lastSyncedRobynPath) {
+            syncShadowPath(robynPath);
         }
+
         if (this.path != null && !this.path.isDone()) {
             int syncedIndex = Math.min(robynPath.getCurrentWaypointIndex(), this.path.getNodeCount() - 1);
             this.path.setNextNodeIndex(syncedIndex);
@@ -82,6 +87,7 @@ public class RobynPathNavigation extends GroundPathNavigation {
     @Override
     public void stop() {
         this.path = null;
+        this.lastSyncedRobynPath = null;
         robyn().stop();
     }
 
@@ -95,16 +101,25 @@ public class RobynPathNavigation extends GroundPathNavigation {
         return robyn().isNavigating();
     }
 
-    @Nullable
-    private Path buildVanillaShadowPath(BlockPos goal) {
-        var robynPath = robyn().getActiveRobynPath();
+    private void syncShadowPath(@Nullable RobynPath robynPath) {
+        this.lastSyncedRobynPath = robynPath;
         if (robynPath == null || robynPath.getWaypoints().isEmpty()) {
-            return null;
+            this.path = null;
+            return;
         }
-        List<Node> nodes = new ArrayList<>();
-        for (Vec3 pt : robynPath.getWaypoints()) {
-            nodes.add(new Node((int) Math.floor(pt.x), (int) Math.floor(pt.y), (int) Math.floor(pt.z)));
+
+        BlockPos goal = this.targetPos != null ? this.targetPos : this.mob.blockPosition();
+        List<Vec3> waypoints = robynPath.getWaypoints();
+        List<Node> nodes = new ArrayList<>(waypoints.size());
+        for (Vec3 pt : waypoints) {
+            nodes.add(new Node(
+                    (int) Math.floor(pt.x),
+                    (int) Math.floor(pt.y),
+                    (int) Math.floor(pt.z)
+            ));
         }
-        return new Path(nodes, goal, true);
+
+        boolean canReach = robynPath.getDestination().distanceToSqr(Vec3.atBottomCenterOf(goal)) <= 2.25D;
+        this.path = new Path(nodes, goal, canReach);
     }
 }
