@@ -53,7 +53,7 @@ public class Jane {
         if (status == JaneStatus.SUCCESS) {
             onSuccess.accept(ctx);
             reset();
-        } else if (status == JaneStatus.FAILURE) {
+        } else if (status == JaneStatus.FAILURE || status == JaneStatus.INTERRUPTED) {
             reset();
         }
 

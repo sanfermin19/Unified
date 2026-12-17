@@ -125,4 +125,17 @@ public class JaneContext {
         LivingEntity target = mob.getTarget();
         return target != null && target.isAlive();
     }
+
+    // Add alongside your existing JaneKey timer helpers:
+    public void setCooldown(JaneKey<Integer> key, int durationTicks) {
+        set(key, mob.tickCount + durationTicks);
+    }
+
+    public boolean isCooldownReady(JaneKey<Integer> key) {
+        return mob.tickCount >= get(key).orElse(0);
+    }
+
+    public int getCooldownRemaining(JaneKey<Integer> key) {
+        return Math.max(0, get(key).orElse(0) - mob.tickCount);
+    }
 }
