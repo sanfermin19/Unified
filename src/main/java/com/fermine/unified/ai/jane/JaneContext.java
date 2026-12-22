@@ -58,6 +58,19 @@ public class JaneContext {
         return get(key, Integer.class).orElse(0) <= 0;
     }
 
+    // Add alongside your existing JaneKey timer helpers:
+    public void setCooldown(JaneKey<Integer> key, int durationTicks) {
+        set(key, mob.tickCount + durationTicks);
+    }
+
+    public boolean isCooldownReady(JaneKey<Integer> key) {
+        return mob.tickCount >= get(key).orElse(0);
+    }
+
+    public int getCooldownRemaining(JaneKey<Integer> key) {
+        return Math.max(0, get(key).orElse(0) - mob.tickCount);
+    }
+
     // --- Type-Safe JaneKey<T> Operations ---
     public <T> void set(JaneKey<T> key, T value) {
         set(key.name(), value);
@@ -126,16 +139,4 @@ public class JaneContext {
         return target != null && target.isAlive();
     }
 
-    // Add alongside your existing JaneKey timer helpers:
-    public void setCooldown(JaneKey<Integer> key, int durationTicks) {
-        set(key, mob.tickCount + durationTicks);
-    }
-
-    public boolean isCooldownReady(JaneKey<Integer> key) {
-        return mob.tickCount >= get(key).orElse(0);
-    }
-
-    public int getCooldownRemaining(JaneKey<Integer> key) {
-        return Math.max(0, get(key).orElse(0) - mob.tickCount);
-    }
 }

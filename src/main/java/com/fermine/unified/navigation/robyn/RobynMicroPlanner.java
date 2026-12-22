@@ -2,13 +2,14 @@ package com.fermine.unified.navigation.robyn;
 
 import com.fermine.unified.navigation.macro.MacroField;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.LevelReader;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 import javax.annotation.Nullable;
@@ -68,7 +69,6 @@ public class RobynMicroPlanner {
             cursor = anchor;
         }
 
-        // Local destination matches the last anchor actually planned
         Vec3 localGoal = anchors.get(count - 1);
         return new RobynPath(splines, localGoal);
     }
@@ -148,27 +148,38 @@ public class RobynMicroPlanner {
 
         double halfWidth = Math.max(0.05D, (entity.getBbWidth() * 0.5D) - 0.05D);
         double height = entity.getBbHeight();
-        boolean climbing = spline.getEnd().y > spline.getStart().y + 0.1D;
-        BlockPos.MutableBlockPos groundCheck = new BlockPos.MutableBlockPos();
+
+        Vec3 p0 = spline.getStart();
+        Vec3 p1 = spline.getControl();
+        Vec3 p2 = spline.getEnd();
+        boolean climbing = p2.y > p0.y + 0.1D;
+
+        LevelReader reader = (level instanceof LevelReader lr) ? lr : null;
+        BlockPos.MutableBlockPos mut = new BlockPos.MutableBlockPos();
+        boolean[] hitScratch = new boolean[1];
 
         for (int i = 1; i < steps; i++) {
             double t = (double) i / (double) steps;
-            Vec3 pt = spline.evaluate(t);
+            double u = 1.0D - t;
+            double uu = u * u;
+            double ut2 = 2.0D * u * t;
+            double tt = t * t;
 
-            double checkY = (climbing && t >= 0.55D)
-                    ? Math.max(pt.y, spline.getEnd().y)
-                    : pt.y;
+            double px = (uu * p0.x) + (ut2 * p1.x) + (tt * p2.x);
+            double py = (uu * p0.y) + (ut2 * p1.y) + (tt * p2.y);
+            double pz = (uu * p0.z) + (ut2 * p1.z) + (tt * p2.z);
 
-            AABB box = new AABB(
-                    pt.x - halfWidth, checkY + 0.08D, pt.z - halfWidth,
-                    pt.x + halfWidth, checkY + height, pt.z + halfWidth
-            );
+            double checkY = (climbing && t >= 0.55D) ? Math.max(py, p2.y) : py;
 
-            if (!isBoxClear(level, box)) {
+            if (!isBoxClear(
+                    level, reader, mut, hitScratch,
+                    px - halfWidth, checkY + 0.08D, pz - halfWidth,
+                    px + halfWidth, checkY + height, pz + halfWidth
+            )) {
                 return false;
             }
 
-            if (requireGroundSupport && !hasGroundNear(level, pt.x, pt.y, pt.z, groundCheck)) {
+            if (requireGroundSupport && !hasGroundNear(level, reader, px, py, pz, mut)) {
                 return false;
             }
         }
@@ -176,11 +187,14 @@ public class RobynMicroPlanner {
     }
 
     private static boolean hasGroundNear(
-            BlockGetter level, double x, double y, double z, BlockPos.MutableBlockPos mut
+            BlockGetter level,
+            @Nullable LevelReader reader,
+            double x, double y, double z,
+            BlockPos.MutableBlockPos mut
     ) {
         int bx = Mth.floor(x);
         int bz = Mth.floor(z);
-        if (level instanceof LevelReader reader && !reader.hasChunk(bx >> 4, bz >> 4)) {
+        if (reader != null && !reader.hasChunk(bx >> 4, bz >> 4)) {
             return false;
         }
         int startY = Mth.floor(y);
@@ -194,32 +208,69 @@ public class RobynMicroPlanner {
         return false;
     }
 
-    private static boolean isBoxClear(BlockGetter level, AABB box) {
-        int minX = Mth.floor(box.minX);
-        int minY = Mth.floor(box.minY) - 1; // Catch 1.5-tall fences/walls/gates protruding from below
-        int minZ = Mth.floor(box.minZ);
-        int maxX = Mth.floor(box.maxX);
-        int maxY = Mth.floor(box.maxY);
-        int maxZ = Mth.floor(box.maxZ);
+    private static boolean isBoxClear(
+            BlockGetter level,
+            @Nullable LevelReader reader,
+            BlockPos.MutableBlockPos mut,
+            boolean[] hit,
+            double boxMinX, double boxMinY, double boxMinZ,
+            double boxMaxX, double boxMaxY, double boxMaxZ
+    ) {
+        int minX = Mth.floor(boxMinX);
+        int minY = Mth.floor(boxMinY) - 1; // Catch 1.5-tall fences/walls/gates protruding from below
+        int minZ = Mth.floor(boxMinZ);
+        int maxX = Mth.floor(boxMaxX);
+        int maxY = Mth.floor(boxMaxY);
+        int maxZ = Mth.floor(boxMaxZ);
 
-        BlockPos.MutableBlockPos mut = new BlockPos.MutableBlockPos();
-        boolean[] hit = {false};
+        int lastChunkX = Integer.MIN_VALUE;
+        int lastChunkZ = Integer.MIN_VALUE;
 
         for (int x = minX; x <= maxX; x++) {
+            int chunkX = x >> 4;
             for (int z = minZ; z <= maxZ; z++) {
-                if (level instanceof LevelReader reader && !reader.hasChunk(x >> 4, z >> 4)) {
-                    return false;
+                int chunkZ = z >> 4;
+                if (reader != null && (chunkX != lastChunkX || chunkZ != lastChunkZ)) {
+                    if (!reader.hasChunk(chunkX, chunkZ)) {
+                        return false;
+                    }
+                    lastChunkX = chunkX;
+                    lastChunkZ = chunkZ;
                 }
+
                 for (int y = minY; y <= maxY; y++) {
                     mut.set(x, y, z);
                     VoxelShape shape = level.getBlockState(mut).getCollisionShape(level, mut);
                     if (shape.isEmpty()) continue;
 
+                    // Fast path for full solid cubes (avoids forAllBoxes + lambda allocation)
+                    if (shape == Shapes.block()) {
+                        if (boxIntersects(
+                                boxMinX, boxMinY, boxMinZ, boxMaxX, boxMaxY, boxMaxZ,
+                                x, y, z, x + 1.0D, y + 1.0D, z + 1.0D
+                        )) {
+                            return false;
+                        }
+                        continue;
+                    }
+
+                    // Zero-allocation outer-bounds rejection for partial shapes (slabs, fences, stairs)
+                    if (!boxIntersects(
+                            boxMinX, boxMinY, boxMinZ, boxMaxX, boxMaxY, boxMaxZ,
+                            x + shape.min(Direction.Axis.X), y + shape.min(Direction.Axis.Y), z + shape.min(Direction.Axis.Z),
+                            x + shape.max(Direction.Axis.X), y + shape.max(Direction.Axis.Y), z + shape.max(Direction.Axis.Z)
+                    )) {
+                        continue;
+                    }
+
+                    hit[0] = false;
                     final int bx = x, by = y, bz = z;
                     shape.forAllBoxes((sx0, sy0, sz0, sx1, sy1, sz1) -> {
-                        if (!hit[0] && box.intersects(
+                        if (!hit[0] && boxIntersects(
+                                boxMinX, boxMinY, boxMinZ, boxMaxX, boxMaxY, boxMaxZ,
                                 bx + sx0, by + sy0, bz + sz0,
-                                bx + sx1, by + sy1, bz + sz1)) {
+                                bx + sx1, by + sy1, bz + sz1
+                        )) {
                             hit[0] = true;
                         }
                     });
@@ -228,5 +279,14 @@ public class RobynMicroPlanner {
             }
         }
         return true;
+    }
+
+    private static boolean boxIntersects(
+            double aMinX, double aMinY, double aMinZ, double aMaxX, double aMaxY, double aMaxZ,
+            double bMinX, double bMinY, double bMinZ, double bMaxX, double bMaxY, double bMaxZ
+    ) {
+        return aMinX < bMaxX && aMaxX > bMinX
+                && aMinY < bMaxY && aMaxY > bMinY
+                && aMinZ < bMaxZ && aMaxZ > bMinZ;
     }
 }

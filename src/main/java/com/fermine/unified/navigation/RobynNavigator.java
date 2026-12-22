@@ -29,6 +29,7 @@ public class RobynNavigator {
     private static final double ARRIVAL_DIST_SQR = 1.1D;
     private static final double TARGET_MOVE_REPLAN_SQR = 2.25D; // 1.5 blocks
     private static final int REPLAN_CHECK_INTERVAL = 12;
+    private static final int REPLAN_FAILURE_BACKOFF = 20;
 
     private final LivingEntity entity;
     private PoiEvaluator poiEvaluator = PoiEvaluator.defaultTerrain();
@@ -49,6 +50,7 @@ public class RobynNavigator {
     private RobynPath activeRobynPath;
 
     private int tickCounter = 0;
+    private int nextAllowedReplanTick = 0;
     private int stuckTicks = 0;
     private Vec3 lastCheckPos = Vec3.ZERO;
 
@@ -82,20 +84,42 @@ public class RobynNavigator {
     }
 
     public boolean goTo(Vec3 destination) {
+        // Avoid hammering replan() every tick if a caller retries the same unreachable goal
+        if (this.targetEntity == null
+                && !this.autoExplorePois
+                && this.targetDestination != null
+                && this.targetDestination.distanceToSqr(destination) < 0.25D
+                && !isNavigating()
+                && this.tickCounter < this.nextAllowedReplanTick) {
+            return false;
+        }
+
         this.targetEntity = null;
         this.autoExplorePois = false;
         this.targetDestination = destination;
         this.lastCheckPos = entity.position();
         this.stuckTicks = 0;
+        this.nextAllowedReplanTick = 0;
         return replan();
     }
 
     public boolean follow(Entity target) {
+        if (this.targetEntity == target) {
+            this.targetDestination = target.position();
+            if (isNavigating()) {
+                return true;
+            }
+            if (this.tickCounter < this.nextAllowedReplanTick) {
+                return false;
+            }
+        }
+
         this.targetEntity = target;
         this.autoExplorePois = false;
         this.targetDestination = target.position();
         this.lastCheckPos = entity.position();
         this.stuckTicks = 0;
+        this.nextAllowedReplanTick = 0;
         return replan();
     }
 
@@ -105,6 +129,7 @@ public class RobynNavigator {
         this.autoExplorePois = true;
         this.lastCheckPos = entity.position();
         this.stuckTicks = 0;
+        this.nextAllowedReplanTick = 0;
         return replan();
     }
 
@@ -116,6 +141,7 @@ public class RobynNavigator {
         this.activeRobynPath = null;
         this.lastCheckPos = entity.position();
         this.stuckTicks = 0;
+        this.nextAllowedReplanTick = 0;
         syncDebugToClients();
     }
 
@@ -169,13 +195,14 @@ public class RobynNavigator {
                     && (lastPlannedTarget == null
                     || targetDestination.distanceToSqr(lastPlannedTarget) > TARGET_MOVE_REPLAN_SQR);
             boolean nearingEndOfWindow = activeRobynPath.getCurrentWaypointIndex() >= activeRobynPath.getWaypoints().size() - 2;
-            boolean blockedAhead = !activeRobynPath.getSplines().isEmpty()
-                    && !RobynMicroPlanner.isSplineClear(entity.level(), entity, activeRobynPath.getSplines().getFirst());
+            RobynSpline currentSpline = activeRobynPath.getCurrentSpline();
+            boolean blockedAhead = currentSpline != null
+                    && !RobynMicroPlanner.isSplineClear(entity.level(), entity, currentSpline);
 
             needsReplan = targetMoved || nearingEndOfWindow || blockedAhead;
         }
 
-        if (needsReplan) {
+        if (needsReplan && tickCounter >= nextAllowedReplanTick) {
             replan();
         }
 
@@ -187,7 +214,7 @@ public class RobynNavigator {
         if ((tickCounter + entity.getId()) % 10 == 0) {
             if (entity.position().distanceToSqr(lastCheckPos) < 0.04D) {
                 stuckTicks += 10;
-                if (stuckTicks >= 30) {
+                if (stuckTicks >= 30 && tickCounter >= nextAllowedReplanTick) {
                     stuckTicks = 0;
                     lastCheckPos = entity.position();
                     replan();
@@ -216,7 +243,9 @@ public class RobynNavigator {
         }
 
         if (activeRobynPath.isDone()) {
-            if (targetDestination != null && pos.distanceToSqr(targetDestination) > ARRIVAL_DIST_SQR) {
+            if (targetDestination != null
+                    && pos.distanceToSqr(targetDestination) > ARRIVAL_DIST_SQR
+                    && tickCounter >= nextAllowedReplanTick) {
                 replan();
             }
             return;
@@ -231,13 +260,16 @@ public class RobynNavigator {
 
         if (this.activeMacroField.isEmpty()) {
             this.activeRobynPath = null;
+            this.nextAllowedReplanTick = this.tickCounter + REPLAN_FAILURE_BACKOFF;
             syncDebugToClients();
             return false;
         }
 
         this.activeRobynPath = RobynMicroPlanner.plan(entity, this.activeMacroField);
+        boolean ok = this.activeRobynPath != null && !this.activeRobynPath.isDone();
+        this.nextAllowedReplanTick = ok ? 0 : (this.tickCounter + REPLAN_FAILURE_BACKOFF);
         syncDebugToClients();
-        return this.activeRobynPath != null && !this.activeRobynPath.isDone();
+        return ok;
     }
 
     private void steerToward(Vec3 waypoint) {
@@ -245,7 +277,6 @@ public class RobynNavigator {
             mob.getMoveControl().setWantedPosition(waypoint.x, waypoint.y, waypoint.z, speedModifier);
             mob.getLookControl().setLookAt(waypoint.x, waypoint.y + entity.getEyeHeight(), waypoint.z);
 
-            // Compare against current waypoint Y rather than a distant goal Y
             boolean needsStepUp = (waypoint.y - mob.getY()) > mob.maxUpStep()
                     || (mob.horizontalCollision && waypoint.y > mob.getY() + 0.1D);
 

@@ -4,6 +4,7 @@ import com.fermine.unified.registry.UnifiedAttributes;
 import it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -32,7 +33,9 @@ public class MacroPoiScanner {
             {1, 1}, {1, -1}, {-1, 1}, {-1, -1}
     };
 
-    private static final int MAX_EXPLORE_RADIUS = 16;
+    private static final int MAX_EXPLORE_RADIUS = 12;
+    private static final int MAX_A_STAR_EXPANSIONS = 1024;
+    private static final double SQRT_2 = 1.41421356D;
 
     private record CellData(double weight, double surfaceY) {}
     private record GridNode(long posKey, double g, double f) {}
@@ -48,6 +51,7 @@ public class MacroPoiScanner {
             boolean includeDebugWeights
     ) {
         BlockGetter level = entity.level();
+        LevelReader reader = (level instanceof LevelReader lr) ? lr : null;
         BlockPos origin = entity.blockPosition();
 
         double rawRadius = entity.getAttributes().hasAttribute(UnifiedAttributes.DETECTION_RADIUS)
@@ -64,7 +68,7 @@ public class MacroPoiScanner {
 
         // Always evaluate origin so A* has a valid starting surface
         evaluateCell(
-                level, entity, origin.getX(), origin.getY(), origin.getZ(),
+                level, reader, entity, origin.getX(), origin.getY(), origin.getZ(),
                 entityHeightBlocks, evaluator, evaluatedCells, impassableCache, scratchPos
         );
 
@@ -85,22 +89,25 @@ public class MacroPoiScanner {
             int oz = origin.getZ();
 
             for (int dx = -exploreRadius; dx <= exploreRadius; dx++) {
+                int cx = ox + dx;
+                int chunkX = cx >> 4;
                 for (int dz = -exploreRadius; dz <= exploreRadius; dz++) {
+                    int cz = oz + dz;
+                    if (reader != null && !reader.hasChunk(chunkX, cz >> 4)) {
+                        continue;
+                    }
                     for (int dy = -verticalRadius; dy <= verticalRadius; dy++) {
                         if (dx == 0 && dy == 0 && dz == 0) continue;
-                        int cx = ox + dx;
                         int cy = oy + dy;
-                        int cz = oz + dz;
 
                         CellData data = evaluateCell(
-                                level, entity, cx, cy, cz, entityHeightBlocks,
+                                level, reader, entity, cx, cy, cz, entityHeightBlocks,
                                 evaluator, evaluatedCells, impassableCache, scratchPos
                         );
                         if (data == null) continue;
 
                         double distSqr = dx * dx + dy * dy + dz * dz;
                         if (data.weight > 0.0D) {
-                            // Pick highest-weight POI; break ties toward closer cells
                             if (data.weight > bestPoiScore
                                     || (data.weight == bestPoiScore && (bestPoi == null || distSqr < bestPoiDistSqr))) {
                                 bestPoiScore = data.weight;
@@ -108,7 +115,6 @@ public class MacroPoiScanner {
                                 bestPoi = new BlockPos(cx, cy, cz);
                             }
                         } else if (data.weight == 0.0D && distSqr > bestFallbackDistSqr) {
-                            // Avoid always picking the NW corner when all terrain is neutral
                             if (fallbackPoi == null || entity.getRandom().nextInt(4) == 0) {
                                 bestFallbackDistSqr = distSqr;
                                 fallbackPoi = new BlockPos(cx, cy, cz);
@@ -122,7 +128,7 @@ public class MacroPoiScanner {
 
         List<Vec3> anchors = (goalCell != null && !origin.equals(goalCell))
                 ? buildLazyCoarseAnchors(
-                level, entity, origin, goalCell, radius, verticalRadius, entityHeightBlocks,
+                level, reader, entity, origin, goalCell, radius, verticalRadius, entityHeightBlocks,
                 evaluator, evaluatedCells, impassableCache, scratchPos
         )
                 : Collections.emptyList();
@@ -145,6 +151,7 @@ public class MacroPoiScanner {
     @Nullable
     private static CellData evaluateCell(
             BlockGetter level,
+            @Nullable LevelReader reader,
             LivingEntity entity,
             int x, int y, int z,
             int entityHeightBlocks,
@@ -158,7 +165,7 @@ public class MacroPoiScanner {
         if (cached != null) return cached;
         if (blockedCache.contains(key)) return null;
 
-        if (level instanceof LevelReader reader && !reader.hasChunk(x >> 4, z >> 4)) {
+        if (reader != null && !reader.hasChunk(x >> 4, z >> 4)) {
             blockedCache.add(key);
             return null;
         }
@@ -201,8 +208,9 @@ public class MacroPoiScanner {
             }
         }
 
-        BlockPos immutablePos = new BlockPos(x, y, z);
-        double weight = evaluator.evaluate(level, entity, immutablePos, feetState, groundState);
+        // Reuse scratch position (evaluators should call .immutable() if retaining feetPos)
+        scratch.set(x, y, z);
+        double weight = evaluator.evaluate(level, entity, scratch, feetState, groundState);
         if (Double.isInfinite(weight) && weight < 0.0D) {
             blockedCache.add(key);
             return null;
@@ -214,32 +222,23 @@ public class MacroPoiScanner {
     }
 
     private static boolean hasHeadroom(
-            BlockGetter level, int x, int y, int z, BlockPos.MutableBlockPos scratch
+            BlockGetter level, @Nullable LevelReader reader, int x, int y, int z, BlockPos.MutableBlockPos scratch
     ) {
-        if (level instanceof LevelReader reader && !reader.hasChunk(x >> 4, z >> 4)) {
+        if (reader != null && !reader.hasChunk(x >> 4, z >> 4)) {
             return false;
         }
         scratch.set(x, y, z);
         return level.getBlockState(scratch).getCollisionShape(level, scratch).isEmpty();
     }
 
-    private static boolean hasVerticalDropClearance(
-            BlockGetter level, int x, int fromY, int toY, int entityHeightBlocks, BlockPos.MutableBlockPos scratch
-    ) {
-        // Ensure entity does not clip through thin floors/ceilings between fromY and toY
-        int topY = fromY + entityHeightBlocks - 1;
-        for (int y = toY + entityHeightBlocks; y <= topY; y++) {
-            if (!hasHeadroom(level, x, y, 0, scratch)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     private static boolean hasDropColumnClear(
-            BlockGetter level, int x, int z, int fromY, int toY, int entityHeightBlocks, BlockPos.MutableBlockPos scratch
+            BlockGetter level,
+            @Nullable LevelReader reader,
+            int x, int z, int fromY, int toY,
+            int entityHeightBlocks,
+            BlockPos.MutableBlockPos scratch
     ) {
-        if (level instanceof LevelReader reader && !reader.hasChunk(x >> 4, z >> 4)) {
+        if (reader != null && !reader.hasChunk(x >> 4, z >> 4)) {
             return false;
         }
         int minClearY = toY + 1;
@@ -262,6 +261,7 @@ public class MacroPoiScanner {
 
     private static List<Vec3> buildLazyCoarseAnchors(
             BlockGetter level,
+            @Nullable LevelReader reader,
             LivingEntity entity,
             BlockPos start,
             BlockPos goal,
@@ -283,22 +283,21 @@ public class MacroPoiScanner {
         long startKey = start.asLong();
         long goalKey = goal.asLong();
         int gx = goal.getX(), gy = goal.getY(), gz = goal.getZ();
-        int sx = start.getX(), sy = start.getY();
+        int sx = start.getX(), sy = start.getY(), sz = start.getZ();
 
         gScore.put(startKey, 0.0D);
-        open.add(new GridNode(startKey, 0.0D, heuristic(sx, sy, start.getZ(), gx, gy, gz)));
+        open.add(new GridNode(startKey, 0.0D, heuristic(sx, sy, sz, gx, gy, gz)));
 
         long bestReachedKey = startKey;
         double bestHeuristicSqr = start.distSqr(goal);
 
         int expandedCount = 0;
-        int maxExpansions = (radius * 2 + 1) * (radius * 2 + 1);
+        int maxExpansions = Math.min((radius * 2 + 1) * (radius * 2 + 1), MAX_A_STAR_EXPANSIONS);
 
         while (!open.isEmpty() && expandedCount < maxExpansions) {
             GridNode current = open.poll();
             long currKey = current.posKey;
 
-            // Skip stale/duplicate PQ entries
             if (!closed.add(currKey)) continue;
             if (current.g > gScore.get(currKey)) continue;
             expandedCount++;
@@ -324,7 +323,7 @@ public class MacroPoiScanner {
                 int nx = cx + dir[0];
                 int nz = cz + dir[1];
 
-                if (Math.abs(nx - sx) > radius || Math.abs(nz - start.getZ()) > radius) {
+                if (Math.abs(nx - sx) > radius || Math.abs(nz - sz) > radius) {
                     continue;
                 }
 
@@ -336,31 +335,29 @@ public class MacroPoiScanner {
                     if (closed.contains(neighborKey)) continue;
 
                     CellData neighborData = evaluateCell(
-                            level, entity, nx, ny, nz, entityHeightBlocks,
+                            level, reader, entity, nx, ny, nz, entityHeightBlocks,
                             evaluator, validCache, blockedCache, scratch
                     );
                     if (neighborData == null) continue;
 
-                    // Vertical clearance checks for step-ups and drops
-                    if (dy == 1 && !hasHeadroom(level, cx, cy + entityHeightBlocks, cz, scratch)) {
+                    if (dy == 1 && !hasHeadroom(level, reader, cx, cy + entityHeightBlocks, cz, scratch)) {
                         continue;
                     }
-                    if (dy < 0 && !hasDropColumnClear(level, nx, nz, cy, ny, entityHeightBlocks, scratch)) {
+                    if (dy < 0 && !hasDropColumnClear(level, reader, nx, nz, cy, ny, entityHeightBlocks, scratch)) {
                         continue;
                     }
 
                     // Prevent diagonal corner-clipping at the higher of the two elevations
                     if (dir[0] != 0 && dir[1] != 0) {
                         int checkY = Math.max(cy, ny);
-                        if (evaluateCell(level, entity, cx + dir[0], checkY, cz, entityHeightBlocks, evaluator, validCache, blockedCache, scratch) == null
-                                || evaluateCell(level, entity, cx, checkY, cz + dir[1], entityHeightBlocks, evaluator, validCache, blockedCache, scratch) == null) {
+                        if (evaluateCell(level, reader, entity, cx + dir[0], checkY, cz, entityHeightBlocks, evaluator, validCache, blockedCache, scratch) == null
+                                || evaluateCell(level, reader, entity, cx, checkY, cz + dir[1], entityHeightBlocks, evaluator, validCache, blockedCache, scratch) == null) {
                             continue;
                         }
                     }
 
-                    double stepDist = (dir[0] != 0 && dir[1] != 0) ? 1.41421356D : 1.0D;
+                    double stepDist = (dir[0] != 0 && dir[1] != 0) ? SQRT_2 : 1.0D;
                     double dropPenalty = dy < 0 ? Math.abs(dy) * 0.5D : (dy > 0 ? 0.6D : 0.0D);
-                    // Additive non-negative penalty keeps A* heuristic admissible
                     double terrainPenalty = Math.max(0.0D, -neighborData.weight);
                     double stepCost = stepDist + dropPenalty + terrainPenalty;
                     double tentativeG = currentG + stepCost;
@@ -376,14 +373,20 @@ public class MacroPoiScanner {
             }
         }
 
-        // Reconstruct raw cell path
-        List<Long> rawKeys = new ArrayList<>();
+        // Reconstruct raw cell path without Long boxing
+        LongArrayList rawKeys = new LongArrayList();
         long stepKey = bestReachedKey;
         while (stepKey != Long.MIN_VALUE && stepKey != startKey) {
             rawKeys.add(stepKey);
             stepKey = cameFrom.get(stepKey);
         }
-        Collections.reverse(rawKeys);
+
+        // Reverse in place
+        for (int lo = 0, hi = rawKeys.size() - 1; lo < hi; lo++, hi--) {
+            long tmp = rawKeys.getLong(lo);
+            rawKeys.set(lo, rawKeys.getLong(hi));
+            rawKeys.set(hi, tmp);
+        }
 
         // Corner-preserving anchor thinning: keep turns, Y-changes, every 3rd cell, and final goal
         List<Vec3> anchors = new ArrayList<>();
@@ -391,7 +394,7 @@ public class MacroPoiScanner {
         int prevDx = 0, prevDz = 0, prevY = sy;
 
         for (int i = 0; i <= lastIdx; i++) {
-            long key = rawKeys.get(i);
+            long key = rawKeys.getLong(i);
             int kx = BlockPos.getX(key);
             int ky = BlockPos.getY(key);
             int kz = BlockPos.getZ(key);
@@ -399,8 +402,12 @@ public class MacroPoiScanner {
             boolean isEnd = (i == lastIdx);
             boolean keep = isEnd || (i % 3 == 2);
 
-            if (!keep && i > 0) {
-                long prevKey = rawKeys.get(i - 1);
+            if (i == 0) {
+                prevDx = kx - sx;
+                prevDz = kz - sz;
+                prevY = ky;
+            } else {
+                long prevKey = rawKeys.getLong(i - 1);
                 int curDx = kx - BlockPos.getX(prevKey);
                 int curDz = kz - BlockPos.getZ(prevKey);
                 if (curDx != prevDx || curDz != prevDz || ky != prevY) {
@@ -408,10 +415,6 @@ public class MacroPoiScanner {
                 }
                 prevDx = curDx;
                 prevDz = curDz;
-                prevY = ky;
-            } else if (i == 0) {
-                prevDx = kx - sx;
-                prevDz = kz - start.getZ();
                 prevY = ky;
             }
 
@@ -432,7 +435,16 @@ public class MacroPoiScanner {
         return dx * dx + dy * dy + dz * dz;
     }
 
+    /**
+     * Admissible 3D octile heuristic matching cardinal (1.0), diagonal (sqrt(2)),
+     * and minimum vertical penalty (0.5 per block).
+     */
     private static double heuristic(int x1, int y1, int z1, int x2, int y2, int z2) {
-        return Math.sqrt(distSqr(x1, y1, z1, x2, y2, z2));
+        int dx = Math.abs(x1 - x2);
+        int dy = Math.abs(y1 - y2);
+        int dz = Math.abs(z1 - z2);
+        int minXZ = Math.min(dx, dz);
+        int maxXZ = Math.max(dx, dz);
+        return (maxXZ - minXZ) + (SQRT_2 * minXZ) + (0.5D * dy);
     }
 }
