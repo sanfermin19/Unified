@@ -9,6 +9,7 @@ import com.fermine.unified.navigation.robyn.RobynSpline;
 import com.fermine.unified.network.SyncRobynDebugPayload;
 import com.fermine.unified.registry.UnifiedAttributes;
 import net.minecraft.core.BlockPos;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
@@ -276,6 +277,27 @@ public class RobynNavigator {
         if (entity instanceof Mob mob) {
             mob.getMoveControl().setWantedPosition(waypoint.x, waypoint.y, waypoint.z, speedModifier);
             mob.getLookControl().setLookAt(waypoint.x, waypoint.y + entity.getEyeHeight(), waypoint.z);
+
+            if (mob.isInWater()) {
+                Vec3 delta = waypoint.subtract(mob.position());
+                double distSqr = delta.lengthSqr();
+                if (distSqr > 1.0E-4D) {
+                    Vec3 dir = delta.normalize();
+                    double swimSpeed = 0.11D * speedModifier;
+                    Vec3 vel = mob.getDeltaMovement();
+
+                    double targetY = mob.horizontalCollision
+                            ? 0.20D // Climb out onto riverbank
+                            : dir.y * swimSpeed;
+
+                    mob.setDeltaMovement(
+                            Mth.lerp(0.25D, vel.x, dir.x * swimSpeed),
+                            Mth.lerp(0.25D, vel.y, targetY),
+                            Mth.lerp(0.25D, vel.z, dir.z * swimSpeed)
+                    );
+                }
+                return;
+            }
 
             boolean needsStepUp = (waypoint.y - mob.getY()) > mob.maxUpStep()
                     || (mob.horizontalCollision && waypoint.y > mob.getY() + 0.1D);

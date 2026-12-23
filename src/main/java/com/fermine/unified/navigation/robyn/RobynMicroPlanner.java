@@ -201,7 +201,7 @@ public class RobynMicroPlanner {
         for (int dy = 0; dy >= -2; dy--) {
             mut.set(bx, startY + dy, bz);
             BlockState state = level.getBlockState(mut);
-            if (!state.getCollisionShape(level, mut).isEmpty()) {
+            if (!state.getCollisionShape(level, mut).isEmpty() || !state.getFluidState().isEmpty()) {
                 return true;
             }
         }
