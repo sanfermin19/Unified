@@ -6,4 +6,8 @@ import javax.annotation.Nullable;
 public interface JaneEntity {
     @Nullable
     JaneEngine getJaneEngine();
+
+    default boolean shouldFloatInWater() {
+        return true;
+    }
 }

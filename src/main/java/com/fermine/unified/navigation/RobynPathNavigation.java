@@ -32,6 +32,19 @@ public class RobynPathNavigation extends GroundPathNavigation {
     }
 
     @Override
+    @Nullable
+    public BlockPos getTargetPos() {
+        if (this.targetPos != null) {
+            return this.targetPos;
+        }
+        RobynPath robynPath = robyn().getActiveRobynPath();
+        if (robynPath != null && robynPath.getDestination() != null) {
+            return BlockPos.containing(robynPath.getDestination());
+        }
+        return robyn().isNavigating() ? this.mob.blockPosition() : null;
+    }
+
+    @Override
     public boolean moveTo(double x, double y, double z, double speed) {
         this.speedModifier = speed;
         this.targetPos = BlockPos.containing(x, y, z);
@@ -69,6 +82,7 @@ public class RobynPathNavigation extends GroundPathNavigation {
         RobynPath robynPath = robyn().getActiveRobynPath();
         if (robynPath == null || robynPath.isDone()) {
             this.path = null;
+            this.targetPos = null;
             this.lastSyncedRobynPath = null;
             return;
         }
@@ -87,6 +101,7 @@ public class RobynPathNavigation extends GroundPathNavigation {
     @Override
     public void stop() {
         this.path = null;
+        this.targetPos = null;
         this.lastSyncedRobynPath = null;
         robyn().stop();
     }
@@ -108,6 +123,11 @@ public class RobynPathNavigation extends GroundPathNavigation {
             return;
         }
 
+        Vec3 dest = robynPath.getDestination();
+        if (dest != null) {
+            this.targetPos = BlockPos.containing(dest);
+        }
+
         BlockPos goal = this.targetPos != null ? this.targetPos : this.mob.blockPosition();
         List<Vec3> waypoints = robynPath.getWaypoints();
         List<Node> nodes = new ArrayList<>(waypoints.size());
@@ -119,7 +139,7 @@ public class RobynPathNavigation extends GroundPathNavigation {
             ));
         }
 
-        boolean canReach = robynPath.getDestination().distanceToSqr(Vec3.atBottomCenterOf(goal)) <= 2.25D;
+        boolean canReach = dest != null && dest.distanceToSqr(Vec3.atBottomCenterOf(goal)) <= 2.25D;
         this.path = new Path(nodes, goal, canReach);
     }
 }
