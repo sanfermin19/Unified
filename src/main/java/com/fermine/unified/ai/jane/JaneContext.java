@@ -12,13 +12,36 @@ public class JaneContext {
 
     private final Mob mob;
     private final Map<String, Object> blackboard = new HashMap<>();
+    private AwarenessTracker awareness;
+    private int deltaTicks = 1;
 
     public JaneContext(Mob mob) {
+        this(mob, new AwarenessTracker(mob));
+    }
+
+    public JaneContext(Mob mob, AwarenessTracker awareness) {
         this.mob = mob;
+        this.awareness = awareness;
     }
 
     public Mob getMob() {
         return mob;
+    }
+
+    public AwarenessTracker getAwareness() {
+        return awareness;
+    }
+
+    public void setAwareness(AwarenessTracker awareness) {
+        this.awareness = awareness;
+    }
+
+    public int getDeltaTicks() {
+        return deltaTicks;
+    }
+
+    void setDeltaTicks(int deltaTicks) {
+        this.deltaTicks = Math.max(1, deltaTicks);
     }
 
     // --- String-Based Blackboard ---
@@ -45,7 +68,7 @@ public class JaneContext {
     }
 
     public int decrementTimer(String key) {
-        int next = get(key, Integer.class).orElse(0) - 1;
+        int next = get(key, Integer.class).orElse(0) - deltaTicks;
         set(key, next);
         return next;
     }
@@ -58,7 +81,7 @@ public class JaneContext {
         return get(key, Integer.class).orElse(0) <= 0;
     }
 
-    // Add alongside your existing JaneKey timer helpers:
+    // --- Tick-Count Cooldowns (inherently LOD-safe) ---
     public void setCooldown(JaneKey<Integer> key, int durationTicks) {
         set(key, mob.tickCount + durationTicks);
     }
@@ -138,5 +161,4 @@ public class JaneContext {
         LivingEntity target = mob.getTarget();
         return target != null && target.isAlive();
     }
-
 }

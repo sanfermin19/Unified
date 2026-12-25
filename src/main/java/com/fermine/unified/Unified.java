@@ -1,7 +1,10 @@
 package com.fermine.unified;
 
 import com.fermine.unified.registry.UnifiedAttributes;
+import com.fermine.unified.spawn.SpawnListener;
+import com.fermine.unified.spawn.UnifiedSpawner;
 import net.minecraft.world.entity.LivingEntity;
+import net.neoforged.neoforge.common.NeoForge;
 import org.slf4j.Logger;
 import com.mojang.logging.LogUtils;
 
@@ -18,6 +21,10 @@ public class Unified {
 
     public Unified(IEventBus modEventBus, ModContainer modContainer) {
         modEventBus.addListener(this::commonSetup);
+        NeoForge.EVENT_BUS.addListener(SpawnListener::onAddReloadListeners);
+        NeoForge.EVENT_BUS.addListener(SpawnListener::onPositionCheck);
+        NeoForge.EVENT_BUS.addListener(UnifiedSpawner::onLevelTick);
+        NeoForge.EVENT_BUS.addListener(UnifiedSpawner::onLivingDeath);
         UnifiedAttributes.register(modEventBus);
     }
 

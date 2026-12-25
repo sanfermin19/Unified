@@ -25,9 +25,26 @@ public final class JaneActions {
             Class<T> targetClass,
             Predicate<? super T> filter
     ) {
+        double radiusSq = radius * radius;
         return Jane.builder(id)
                 .during(ctx -> {
                     var mob = ctx.getMob();
+                    AwarenessTracker awareness = ctx.getAwareness();
+
+                    // Fast path: reuse shared AwarenessTracker census (zero extra AABB scans)
+                    if (radius <= awareness.getHorizontalRadius()) {
+                        T target = awareness.nearestOfClass(
+                                targetClass,
+                                e -> mob.distanceToSqr(e) <= radiusSq && filter.test(e)
+                        );
+                        if (target != null) {
+                            mob.setTarget(target);
+                            return JaneStatus.SUCCESS;
+                        }
+                        return JaneStatus.RUNNING;
+                    }
+
+                    // Fallback for long-range scans wider than AwarenessTracker's radius
                     if ((mob.tickCount + mob.getId()) % intervalTicks == 0) {
                         AABB searchArea = mob.getBoundingBox().inflate(radius, radius / 2.0D, radius);
                         List<T> targets = mob.level().getEntitiesOfClass(
@@ -140,4 +157,5 @@ public final class JaneActions {
                 })
                 .build();
     }
+
 }
